@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iCloud 照片下载监控</title>
+<style>
+:root {
+  --bg: #f6f7f9; --card: #ffffff; --text: #1c1f24; --muted: #6b7280; --line: #e5e7eb;
+  --photo: #2f7de1; --video: #d9822b; --ok: #1f9d55; --warn: #c2410c; --track: #eef0f3;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #111317; --card: #1a1d23; --text: #e8eaed; --muted: #9aa0a8; --line: #2a2e36;
+          --photo: #5b9cf0; --video: #f0a457; --ok: #3ccf7f; --warn: #f97316; --track: #262a31; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+main { max-width: 1100px; margin: 0 auto; padding: 24px 16px 48px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 4px; }
+h1 { font-size: 22px; margin: 0; }
+.pill { padding: 3px 10px; border-radius: 999px; font-weight: 600; font-size: 13px; }
+.pill.ok { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+.pill.warn { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+.pill.idle { background: var(--track); color: var(--muted); }
+.sub { color: var(--muted); font-size: 12px; margin-bottom: 20px; word-break: break-all; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+.k { color: var(--muted); font-size: 12px; }
+.v { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.s { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+h2 { font-size: 15px; margin: 0 0 12px; }
+.bar-row { margin-bottom: 14px; }
+.bar-head { display: flex; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; margin-bottom: 4px; flex-wrap: wrap; }
+.bar { height: 12px; background: var(--track); border-radius: 6px; overflow: hidden; }
+.bar > div { height: 100%; border-radius: 6px; transition: width .6s; }
+canvas { width: 100%; height: 200px; display: block; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+@media (max-width: 760px) { .two { grid-template-columns: 1fr; } }
+.foot { color: var(--muted); font-size: 12px; margin-top: 14px; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>iCloud 照片下载监控</h1>
+    <span id="pill" class="pill idle">连接中…</span>
+  </header>
+  <div class="sub" id="lib"></div>
+
+  <div class="grid">
+    <div class="card"><div class="k">实时网速（照片相关进程）</div><div class="v" id="net">—</div><div class="s" id="netAvg"></div></div>
+    <div class="card"><div class="k">最近 1 小时写入硬盘</div><div class="v" id="h1">—</div><div class="s" id="h1s"></div></div>
+    <div class="card"><div class="k">最近 24 小时写入硬盘</div><div class="v" id="h24">—</div><div class="s" id="h24s"></div></div>
+    <div class="card"><div class="k">按最近 6 小时速度，预计还需</div><div class="v" id="eta">—</div><div class="s" id="etas"></div></div>
+  </div>
+
+  <div class="card" style="margin-bottom:12px">
+    <h2>原件下载进度 <span class="s" id="dbt"></span></h2>
+    <div id="bars"><div class="s">正在读取数据库…（每 5 分钟更新一次）</div></div>
+  </div>
+
+  <div class="two">
+    <div class="card"><h2>每小时写入量（最近 72 小时，GB）</h2><canvas id="hourly"></canvas></div>
+    <div class="card"><h2>网速（最近 1 小时，MB/s）</h2><canvas id="netc"></canvas></div>
+  </div>
+
+  <div class="foot" id="foot"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const GB = b => b / 1e9;
+const fmtGB = b => b >= 1e12 ? (b / 1e12).toFixed(2) + ' TB' : GB(b).toFixed(1) + ' GB';
+const fmtRate = bps => bps >= 1e6 ? (bps / 1e6).toFixed(1) + ' MB/s' : (bps / 1e3).toFixed(0) + ' KB/s';
+const num = n => n.toLocaleString('zh-CN');
+const ago = s => s < 90 ? Math.round(s) + ' 秒前' : s < 5400 ? Math.round(s / 60) + ' 分钟前' : s < 172800 ? (s / 3600).toFixed(1) + ' 小时前' : (s / 86400).toFixed(1) + ' 天前';
+const clock = t => new Date(t * 1000).toLocaleTimeString('zh-CN', {hour12: false});
+function dur(sec) {
+  if (!isFinite(sec)) return '无法估算';
+  const d = sec / 86400;
+  if (d >= 365) return '超过 1 年';
+  if (d >= 2) return d.toFixed(0) + ' 天';
+  return (sec / 3600).toFixed(1) + ' 小时';
+}
+
+function setupCanvas(c) {
+  const r = c.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+  c.width = r.width * dpr; c.height = r.height * dpr;
+  const ctx = c.getContext('2d'); ctx.scale(dpr, dpr);
+  return [ctx, r.width, r.height];
+}
+function axes(ctx, w, h, max, unit) {
+  ctx.strokeStyle = css('--line'); ctx.fillStyle = css('--muted'); ctx.font = '11px -apple-system, sans-serif';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = 8 + (h - 30) * (1 - i / 4);
+    ctx.beginPath(); ctx.moveTo(40, y); ctx.lineTo(w, y); ctx.stroke();
+    ctx.fillText((max * i / 4).toFixed(max < 4 ? 1 : 0), 4, y + 4);
+  }
+}
+function drawHourly(hourly, now) {
+  const [ctx, w, h] = setupCanvas($('hourly'));
+  const start = Math.floor(now / 3600) * 3600 - 71 * 3600;
+  const map = new Map(hourly.map(([t, b]) => [t, b]));
+  const vals = []; for (let i = 0; i < 72; i++) vals.push(GB(map.get(start + i * 3600) || 0));
+  const max = Math.max(1, ...vals) * 1.1;
+  axes(ctx, w, h, max);
+  const bw = (w - 44) / 72;
+  ctx.fillStyle = css('--photo');
+  vals.forEach((v, i) => { const bh = (h - 30) * v / max; ctx.fillRect(42 + i * bw, 8 + (h - 30) - bh, Math.max(1, bw - 1), bh); });
+  ctx.fillStyle = css('--muted');
+  for (let i = 0; i < 72; i += 12) {
+    const d = new Date((start + i * 3600) * 1000);
+    ctx.fillText(`${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}时`, 42 + i * bw, h - 6);
+  }
+}
+function drawNet(net, now) {
+  const [ctx, w, h] = setupCanvas($('netc'));
+  const pts = net.map(([t, v]) => [t, v / 1e6]);
+  const max = Math.max(0.5, ...pts.map(p => p[1])) * 1.1;
+  axes(ctx, w, h, max);
+  const x = t => 42 + (w - 44) * (1 - (now - t) / 3600);
+  const y = v => 8 + (h - 30) * (1 - v / max);
+  ctx.strokeStyle = css('--photo'); ctx.lineWidth = 1.5; ctx.beginPath();
+  pts.forEach(([t, v], i) => i ? ctx.lineTo(x(t), y(v)) : ctx.moveTo(x(t), y(v)));
+  ctx.stroke();
+  ctx.fillStyle = css('--muted');
+  ['60 分钟前', '30 分钟前', '现在'].forEach((s, i) => ctx.fillText(s, 42 + (w - 80) * i / 2, h - 6));
+}
+
+function bar(label, color, done, total, sub) {
+  const pct = total ? done / total * 100 : 0;
+  return `<div class="bar-row"><div class="bar-head"><span><b>${label}</b> ${sub}</span><span>${pct.toFixed(1)}%</span></div>
+    <div class="bar"><div style="width:${pct}%;background:${color}"></div></div></div>`;
+}
+
+let last = null;
+async function tick() {
+  try {
+    const s = await (await fetch('/api/status', {cache: 'no-store'})).json();
+    last = s; render(s);
+  } catch (e) {
+    $('pill').className = 'pill warn'; $('pill').textContent = '监控程序未运行';
+  }
+}
+function render(s) {
+  $('lib').textContent = '图库：' + s.library;
+  const now = s.now, fs = s.fs, db = s.db;
+  const net = s.net, cur = net.length ? net[net.length - 1][1] : 0;
+  const recent = net.filter(([t]) => now - t < 300), avg5 = recent.length ? recent.reduce((a, b) => a + b[1], 0) / recent.length : 0;
+  $('net').textContent = net.length ? fmtRate(cur) : '—';
+  $('netAvg').textContent = net.length ? '近 5 分钟平均 ' + fmtRate(avg5) : '采样中…';
+
+  if (fs) {
+    const w = fs.windows, sinceNew = now - fs.last_new;
+    $('h1').textContent = fmtGB(w['3600'].bytes); $('h1s').textContent = num(w['3600'].files) + ' 个文件';
+    $('h24').textContent = fmtGB(w['86400'].bytes); $('h24s').textContent = num(w['86400'].files) + ' 个文件';
+    const active = w['600'].files > 0;
+    $('pill').className = 'pill ' + (active ? 'ok' : sinceNew > 3600 ? 'warn' : 'idle');
+    $('pill').textContent = active ? '● 正在下载' : '停滞中 · 上次写入 ' + ago(sinceNew);
+    drawHourly(fs.hourly, now);
+    $('foot').innerHTML = `本地原件文件 ${num(fs.files)} 个，共 ${fmtGB(fs.bytes)} · 最新文件写入于 ${new Date(fs.last_new * 1000).toLocaleString('zh-CN', {hour12: false})}` +
+      ` · 进程 CPU：${Object.entries(s.procs).map(([k, v]) => k + ' ' + v + '%').join('，') || '—'}` +
+      ` · 页面每 5 秒刷新，最后更新 ${clock(now)}`;
+  } else {
+    $('pill').className = 'pill idle'; $('pill').textContent = '首次扫描中…';
+  }
+  drawNet(net, now);
+
+  if (db) {
+    const p = db.photo, v = db.video;
+    const pT = p.local[0] + p.missing[0], vT = v.local[0] + v.missing[0];
+    const bL = p.local[1] + v.local[1], bT = bL + p.missing[1] + v.missing[1];
+    const remainN = p.missing[0] + v.missing[0], remainB = p.missing[1] + v.missing[1];
+    $('bars').innerHTML =
+      bar('照片', css('--photo'), p.local[0], pT, `已下载 ${num(p.local[0])} / ${num(pT)} 张 · 剩 ${num(p.missing[0])} 张（${fmtGB(p.missing[1])}）`) +
+      bar('视频', css('--video'), v.local[0], vT, `已下载 ${num(v.local[0])} / ${num(vT)} 个 · 剩 ${num(v.missing[0])} 个（${fmtGB(v.missing[1])}）`) +
+      bar('总容量', css('--ok'), bL, bT, `已下载 ${fmtGB(bL)} / ${fmtGB(bT)} · 剩余原件 ${num(remainN)} 个（${fmtGB(remainB)}）`);
+    $('dbt').textContent = '· 数据库读取于 ' + clock(db.t);
+    if (fs) {
+      const r6 = fs.windows['21600'].bytes / 21600, r24 = fs.windows['86400'].bytes / 86400;
+      $('eta').textContent = r6 > 0 ? dur(remainB / r6) : '无法估算';
+      $('etas').textContent = `剩 ${fmtGB(remainB)} · 6 小时均速 ${fmtRate(r6)}` + (r24 > 0 ? ` · 按 24 小时均速约 ${dur(remainB / r24)}` : '');
+    }
+  } else if (s.db_error) {
+    $('bars').innerHTML = `<div class="s">读取数据库失败：${s.db_error}</div>`;
+  }
+}
+addEventListener('resize', () => last && render(last));
+tick(); setInterval(tick, 5000);
+</script>
+</body>
+</html>

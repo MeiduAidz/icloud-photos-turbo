@@ -1,0 +1,7 @@
+*.log
+*.out
+force_download_state*.json
+watchdog_status.json
+backup/
+__pycache__/
+.DS_Store
